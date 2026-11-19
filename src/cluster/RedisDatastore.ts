@@ -115,7 +115,9 @@ class RedisDatastore {
     }
     if (!this.heartbeatWhenIdle && this._isIdle()) return;
     try {
-      const reply = (await this.runScript("heartbeat", [])) as
+      const counts = this.instance.counts();
+      const pending = counts.RECEIVED + counts.QUEUED + counts.RUNNING + counts.EXECUTING;
+      const reply = (await this.runScript("heartbeat", [pending])) as
         | [orphaned: number, refillIn: number | null, capacity?: number]
         | undefined;
       const [running, refillIn, capacity] = reply ?? [0];

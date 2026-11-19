@@ -885,6 +885,8 @@ const limiter = new Bottleneck({
 
 **Note: When using Groups**, the `timeout` option has a default of `300000` milliseconds and the generated limiters automatically receive an `id` with the pattern `${group.id}-${KEY}`.
 
+**Note: `timeout` and active jobs.** The limiter's state counts as inactive once no limiter in the Cluster has received, queued, running or executing jobs. A limiter with jobs renews the TTL on every heartbeat, so `heartbeatInterval` (default `5000`) must be shorter than `timeout`. A job that never settles therefore keeps the state, and the capacity it holds, until it reaches its `expiration`. A crashed client's job with no `expiration` holds its capacity for as long as any other limiter has jobs on that key.
+
 ### Redis heartbeats
 
 Redis and ioredis limiters send no heartbeats while they have no jobs. The next call applies any reservoir intervals that elapsed in the meantime, so use `currentReservoir()` rather than reading the balance from Redis directly. A limiter waiting for its reservoir wakes up when the next refill is due, even between heartbeats.
