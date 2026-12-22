@@ -543,6 +543,7 @@ describe("Cluster coordination", () => {
       maxConcurrent: 50,
       minTime: 50,
       timeout: 300,
+      heartbeatWhenIdle: true,
       heartbeatInterval: 5,
     });
     const key = "heartbeat";

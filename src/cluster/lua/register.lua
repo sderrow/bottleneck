@@ -47,5 +47,6 @@ if conditions_check(capacity, weight) then
   return {true, wait, reservoir}
 
 else
-  return {false}
+  -- Tell a client blocked on the reservoir when to try again
+  return {false, reservoir ~= nil and weight > reservoir and state['refill_in'] or nil}
 end

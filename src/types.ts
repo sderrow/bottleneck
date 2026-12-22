@@ -75,6 +75,8 @@ export type BottleneckOptions = {
   readonly timeout?: number | null;
   /** Every `heartbeatInterval` ms, the `reservoir` is assessed. */
   readonly heartbeatInterval?: number | null;
+  /** Redis only. Keep sending heartbeats while nothing is queued or running, e.g. to report `"orphaned-jobs"` from a limiter that runs no jobs. Defaults to false. */
+  readonly heartbeatWhenIdle?: boolean | null;
   /** How long in ms a client can go without contacting Redis before the cluster treats it as unresponsive. Its running jobs stay counted until it responds again or they expire, and the `"orphaned-jobs"` event reports them. Shared by every client of the limiter: the client that creates the limiter's state in Redis sets it. Keep it well above every client's `heartbeatInterval`, or clients look unresponsive between heartbeats. Defaults to 10000. */
   readonly clientTimeout?: number | null;
 };

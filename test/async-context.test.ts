@@ -82,7 +82,9 @@ describe("Async context", () => {
       const als = new AsyncLocalStorage<string>();
       // A heartbeat that inherited this store would keep reporting into the
       // constructing caller (e.g. its trace) for the limiter's whole lifetime.
-      const limiter = als.run("constructor-store", () => makeLimiter({ heartbeatInterval: 20 }));
+      const limiter = als.run("constructor-store", () =>
+        makeLimiter({ heartbeatInterval: 20, heartbeatWhenIdle: true }),
+      );
 
       const heartbeatStore = new Promise((resolve) => {
         limiter.on("debug", (message: string) => {

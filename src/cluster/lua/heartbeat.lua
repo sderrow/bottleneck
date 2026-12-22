@@ -1,1 +1,3 @@
-return process_tick(now, true)['orphaned']
+local state = process_tick(now, true)
+
+return {state['orphaned'], state['refill_in']}

@@ -1,3 +1,6 @@
+-- Apply intervals that elapsed while idle before changing the settings
+process_tick(now, false)
+
 local args = {'hmset', settings_key}
 
 for i = num_static_argv + 1, #ARGV do
