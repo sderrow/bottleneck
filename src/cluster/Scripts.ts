@@ -1,13 +1,19 @@
 import lua from "./lua/index";
 
-const headers: Record<string, string> = {
-  refs: lua["refs.lua"] as string,
-  validate_keys: lua["validate_keys.lua"] as string,
-  validate_client: lua["validate_client.lua"] as string,
-  refresh_expiration: lua["refresh_expiration.lua"] as string,
-  process_tick: lua["process_tick.lua"] as string,
-  conditions_check: lua["conditions_check.lua"] as string,
-  get_time: lua["get_time.lua"] as string,
+function source(file: string): string {
+  const script = lua[file];
+  if (script == null) throw new Error(`Missing Redis script: ${file}`);
+  return script;
+}
+
+const headers = {
+  refs: source("refs.lua"),
+  validate_keys: source("validate_keys.lua"),
+  validate_client: source("validate_client.lua"),
+  refresh_expiration: source("refresh_expiration.lua"),
+  process_tick: source("process_tick.lua"),
+  conditions_check: source("conditions_check.lua"),
+  get_time: source("get_time.lua"),
 };
 
 export const allKeys = (id: string): string[] => [
@@ -43,9 +49,50 @@ export const allKeys = (id: string): string[] => [
   `b_${id}_client_last_seen`,
 ];
 
+// Redis sends Lua true/false as 1/null and ends an array at its first nil.
+type LuaBoolean = 1 | null;
+
+/** "retry" returns a registration whose job is still queued, "drop" one whose job is gone. */
+export type Cancellation = "retry" | "drop";
+
+/** What each script takes and returns. Keep in step with the .lua files: nothing checks replies at runtime. */
+type Scripts = {
+  init: { args: [clear: 0 | 1, version: string, ...settings: string[]]; reply: [] };
+  group_check: { args: []; reply: LuaBoolean };
+  register_client: { args: [queued: number]; reply: [] };
+  blacklist_client: { args: [client: string]; reply: [] };
+  heartbeat: {
+    args: [pending: number];
+    // undefined when the keys are missing, see runScript
+    reply: [orphaned: number, refillIn: number | null, capacity?: number] | undefined;
+  };
+  update_settings: { args: string[]; reply: [] };
+  running: { args: []; reply: number };
+  queued: { args: []; reply: number };
+  done: { args: []; reply: number };
+  check: { args: [weight: number]; reply: LuaBoolean };
+  submit: {
+    args: [queueLength: number, weight: number];
+    reply: [reachedHWM: LuaBoolean, blocked: LuaBoolean, strategy?: number];
+  };
+  register: {
+    args: [index: string, weight: number, expiration: number | ""];
+    reply: [success: 1, wait: number, reservoir?: number] | [success: null, refillIn?: number];
+  };
+  free: { args: [index: string, cancellation: Cancellation | ""]; reply: number };
+  current_reservoir: { args: []; reply: number | null };
+  increment_reservoir: { args: [incr: number]; reply: number };
+};
+
+export type ScriptName = keyof Scripts;
+export type ScriptCall = {
+  [Name in ScriptName]: [name: Name, args: Scripts[Name]["args"]];
+}[ScriptName];
+export type ScriptReply<Name extends ScriptName> = Scripts[Name]["reply"];
+
 type Template = {
   keys: typeof allKeys;
-  headers: string[];
+  headers: (keyof typeof headers)[];
   refresh_expiration: boolean;
   code: string;
 };
@@ -55,95 +102,93 @@ const templates = {
     keys: allKeys,
     headers: ["process_tick"],
     refresh_expiration: true,
-    code: lua["init.lua"] as string,
+    code: source("init.lua"),
   },
   group_check: {
     keys: allKeys,
     headers: [],
     refresh_expiration: false,
-    code: lua["group_check.lua"] as string,
+    code: source("group_check.lua"),
   },
   register_client: {
     keys: allKeys,
     headers: ["validate_keys"],
     refresh_expiration: true,
-    code: lua["register_client.lua"] as string,
+    code: source("register_client.lua"),
   },
   blacklist_client: {
     keys: allKeys,
     headers: ["validate_keys", "validate_client"],
     refresh_expiration: false,
-    code: lua["blacklist_client.lua"] as string,
+    code: source("blacklist_client.lua"),
   },
   heartbeat: {
     keys: allKeys,
     headers: ["validate_keys", "validate_client", "process_tick"],
     refresh_expiration: true,
-    code: lua["heartbeat.lua"] as string,
+    code: source("heartbeat.lua"),
   },
   update_settings: {
     keys: allKeys,
     headers: ["validate_keys", "validate_client", "process_tick"],
     refresh_expiration: true,
-    code: lua["update_settings.lua"] as string,
+    code: source("update_settings.lua"),
   },
   running: {
     keys: allKeys,
     headers: ["validate_keys", "validate_client", "process_tick"],
     refresh_expiration: false,
-    code: lua["running.lua"] as string,
+    code: source("running.lua"),
   },
   queued: {
     keys: allKeys,
     headers: ["validate_keys", "validate_client"],
     refresh_expiration: false,
-    code: lua["queued.lua"] as string,
+    code: source("queued.lua"),
   },
   done: {
     keys: allKeys,
     headers: ["validate_keys", "validate_client", "process_tick"],
     refresh_expiration: false,
-    code: lua["done.lua"] as string,
+    code: source("done.lua"),
   },
   check: {
     keys: allKeys,
     headers: ["validate_keys", "validate_client", "process_tick", "conditions_check"],
     refresh_expiration: false,
-    code: lua["check.lua"] as string,
+    code: source("check.lua"),
   },
   submit: {
     keys: allKeys,
     headers: ["validate_keys", "validate_client", "process_tick", "conditions_check"],
     refresh_expiration: true,
-    code: lua["submit.lua"] as string,
+    code: source("submit.lua"),
   },
   register: {
     keys: allKeys,
     headers: ["validate_keys", "validate_client", "process_tick", "conditions_check"],
     refresh_expiration: true,
-    code: lua["register.lua"] as string,
+    code: source("register.lua"),
   },
   free: {
     keys: allKeys,
     headers: ["validate_keys", "validate_client", "process_tick"],
     refresh_expiration: true,
-    code: lua["free.lua"] as string,
+    code: source("free.lua"),
   },
   current_reservoir: {
     keys: allKeys,
     headers: ["validate_keys", "validate_client", "process_tick"],
     refresh_expiration: false,
-    code: lua["current_reservoir.lua"] as string,
+    code: source("current_reservoir.lua"),
   },
   increment_reservoir: {
     keys: allKeys,
     headers: ["validate_keys", "validate_client", "process_tick"],
     refresh_expiration: true,
-    code: lua["increment_reservoir.lua"] as string,
+    code: source("increment_reservoir.lua"),
   },
-} satisfies Record<string, Template>;
-
-export type ScriptName = keyof typeof templates;
+} satisfies Record<ScriptName, Template>;
 
 export const names = Object.keys(templates) as ScriptName[];
 

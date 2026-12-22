@@ -249,7 +249,7 @@ class Bottleneck {
   }
 
   clusterQueued(): Promise<number> {
-    return this._store.__queued__() as Promise<number>;
+    return this._store.__queued__();
   }
 
   empty(): boolean {
@@ -257,11 +257,11 @@ class Bottleneck {
   }
 
   running(): Promise<number> {
-    return this._store.__running__() as Promise<number>;
+    return this._store.__running__();
   }
 
   done(): Promise<number> {
-    return this._store.__done__() as Promise<number>;
+    return this._store.__done__();
   }
 
   jobStatus(id: string): Status | null {
@@ -631,11 +631,11 @@ class Bottleneck {
   }
 
   currentReservoir(): Promise<number | null> {
-    return this._store.__currentReservoir__() as Promise<number | null>;
+    return this._store.__currentReservoir__();
   }
 
   incrementReservoir(incr = 0): Promise<number | null> {
-    return this._store.__incrementReservoir__(incr) as Promise<number | null>;
+    return this._store.__incrementReservoir__(incr);
   }
 }
 
