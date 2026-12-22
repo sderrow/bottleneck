@@ -103,6 +103,7 @@ class Bottleneck {
     Promise,
     timeout: null as number | null,
     heartbeatInterval: 5000,
+    heartbeatWhenIdle: false,
     clientTimeout: 10000,
     Redis: null,
     clientOptions: {} as object,

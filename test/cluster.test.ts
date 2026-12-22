@@ -24,7 +24,7 @@ const pauseHeartbeats = (limiter: Limiter) => {
   const connection = redisStore(limiter).connection;
   const original = connection.__runScript__;
   connection.__runScript__ = (name: ScriptName, id: string, args: unknown[]) =>
-    name === "heartbeat" ? Promise.resolve(0) : original.call(connection, name, id, args);
+    name === "heartbeat" ? Promise.resolve([0]) : original.call(connection, name, id, args);
   return () => {
     connection.__runScript__ = original;
   };
@@ -524,6 +524,7 @@ describe("Cluster-only", () => {
     const limiter1 = makeLimiter();
     const limiter2 = makeLimiter({
       id: "lost",
+      heartbeatWhenIdle: true,
       heartbeatInterval: 150,
     });
     const getData = (limiter: Limiter) => {
@@ -820,7 +821,7 @@ describe("Cluster-only", () => {
     });
     // Sequence init so rootLimiter's clientTimeout wins over limiter2's defaults.
     await rootLimiter.ready();
-    const limiter2 = makeLimiter({ id: "orphaned" });
+    const limiter2 = makeLimiter({ id: "orphaned", heartbeatWhenIdle: true });
     await limiter2.ready();
 
     const never = new Promise(() => {});
@@ -848,7 +849,7 @@ describe("Cluster-only", () => {
     });
     await limiter1.ready();
     const limiter2 = makeLimiter({ id: "orphaned-many", heartbeatInterval: 50 });
-    const survivor = makeLimiter({ id: "orphaned-many" });
+    const survivor = makeLimiter({ id: "orphaned-many", heartbeatWhenIdle: true });
     await Promise.all([limiter2.ready(), survivor.ready()]);
 
     const never = new Promise(() => {});
@@ -873,7 +874,7 @@ describe("Cluster-only", () => {
   }) => {
     const rootLimiter = makeLimiter({ id: "orphaned-responsive", maxConcurrent: 1 });
     await rootLimiter.ready();
-    const limiter2 = makeLimiter({ id: "orphaned-responsive" });
+    const limiter2 = makeLimiter({ id: "orphaned-responsive", heartbeatWhenIdle: true });
     await limiter2.ready();
 
     const events: { running: number }[] = [];
@@ -906,7 +907,7 @@ describe("Cluster-only", () => {
       heartbeatInterval: 50,
     });
     await rootLimiter.ready();
-    const limiter2 = makeLimiter({ id: "orphaned-expired" });
+    const limiter2 = makeLimiter({ id: "orphaned-expired", heartbeatWhenIdle: true });
     await limiter2.ready();
 
     const events: { running: number }[] = [];
@@ -950,7 +951,7 @@ describe("Cluster-only", () => {
       heartbeatInterval: 50,
     });
     await rootLimiter.ready();
-    const limiter2 = makeLimiter({ id: "orphaned-returns" });
+    const limiter2 = makeLimiter({ id: "orphaned-returns", heartbeatWhenIdle: true });
     await limiter2.ready();
 
     const events: { running: number }[] = [];
@@ -1122,7 +1123,7 @@ describe("Cluster-only", () => {
 
   test("Should surface heartbeat errors unless disconnecting", async ({ makeLimiter }) => {
     const limiter = makeLimiter(
-      { maxConcurrent: 2, heartbeatInterval: 50 },
+      { maxConcurrent: 2, heartbeatInterval: 50, heartbeatWhenIdle: true },
       { expectErrors: true },
     );
     await limiter.ready();

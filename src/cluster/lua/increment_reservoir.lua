@@ -1,3 +1,6 @@
+-- Apply intervals that elapsed while idle before changing the settings
+process_tick(now, false)
+
 local incr = tonumber(ARGV[num_static_argv + 1])
 
 redis.call('hincrby', settings_key, 'reservoir', incr)

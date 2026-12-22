@@ -20,6 +20,7 @@ class RedisDatastore {
   Promise: PromiseConstructor = Promise;
   timeout: number | null = null;
   heartbeatInterval = 5000;
+  heartbeatWhenIdle = false;
   clientTimeout = 10000;
   clearDatastore = false;
   connection!: RedisConnection | IORedisConnection;
@@ -29,6 +30,8 @@ class RedisDatastore {
   clients: Partial<RedisClients> = {};
   capacityPriorityCounters: Record<string, ReturnType<typeof setTimeout>> = {};
   heartbeat: ReturnType<typeof setInterval> | undefined;
+  /** @internal */
+  _refillTimer: ReturnType<typeof setTimeout> | undefined;
   ready: Promise<RedisClients>;
 
   constructor(instance: Bottleneck, storeOptions: StoreOptions, storeInstanceOptions: object) {
@@ -90,21 +93,54 @@ class RedisDatastore {
     await this.connection.__addLimiter__(this.instance);
     await this.runScript("register_client", [this.instance.queued()]);
     if (!this._disconnecting) {
-      this.heartbeat = setDetachedInterval(async () => {
-        try {
-          const running = Number((await this.runScript("heartbeat", [])) ?? 0);
-          if (running > 0 || this._orphaned > 0) {
-            this._orphaned = running;
-            this.instance.Events.trigger("orphaned-jobs", { running });
-          }
-        } catch (e) {
-          if (!this._disconnecting) {
-            this.instance.Events.trigger("error", e);
-          }
-        }
-      }, this.heartbeatInterval).unref?.();
+      this.heartbeat = setDetachedInterval(() => this._heartbeat(), this.heartbeatInterval);
+      this.heartbeat.unref?.();
     }
     return clients;
+  }
+
+  /** @internal */
+  async _heartbeat(): Promise<void> {
+    if (this.connection.terminated || (!this.heartbeatWhenIdle && this._isIdle())) return;
+    try {
+      const [running, refillIn] = ((await this.runScript("heartbeat", [])) ?? [0]) as [
+        orphaned: number,
+        refillIn?: number | null,
+      ];
+      if (running > 0 || this._orphaned > 0) {
+        this._orphaned = running;
+        this.instance.Events.trigger("orphaned-jobs", { running });
+      }
+      this._wakeOnRefill(refillIn);
+    } catch (e) {
+      if (!this._disconnecting) {
+        this.instance.Events.trigger("error", e);
+      }
+    }
+  }
+
+  /**
+   * Nothing for a heartbeat to maintain: the next script call re-registers this
+   * client if it was pruned and applies any elapsed reservoir intervals.
+   * @internal
+   */
+  _isIdle(): boolean {
+    const [received, queued, running, executing] = this.instance._states.counts;
+    if (received + queued + running + executing > 0) return false;
+    // Orphans already reported still owe their listener a final `running: 0`.
+    return this._orphaned === 0 || this.instance.Events.listenerCount("orphaned-jobs") === 0;
+  }
+
+  /**
+   * Idle clients don't look for refills, so a waiting queue checks when the next
+   * one is due. Later refills are left to the regular heartbeat.
+   * @internal
+   */
+  _wakeOnRefill(refillIn: number | null | undefined): void {
+    clearTimeout(this._refillTimer);
+    if (!refillIn || refillIn > this.heartbeatInterval || this.instance.queued() === 0) return;
+    this._refillTimer = setDetachedTimeout(() => this._heartbeat(), refillIn);
+    this._refillTimer.unref?.();
   }
 
   /** @internal */
@@ -168,6 +204,7 @@ class RedisDatastore {
   async __disconnect__(flush?: boolean): Promise<unknown> {
     this._disconnecting = true;
     clearInterval(this.heartbeat);
+    clearTimeout(this._refillTimer);
     if (this.sharedConnection) {
       await this.connection.__removeLimiter__(this.instance);
     } else {
@@ -290,6 +327,7 @@ class RedisDatastore {
       this.prepareArray([index, weight, expiration]),
     )) as unknown[];
 
+    if (!success) this._wakeOnRefill(wait as number | null);
     return {
       success: this.convertBool(success),
       wait,

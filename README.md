@@ -573,7 +573,7 @@ limiter.on("orphaned-jobs", function ({ running }) {
 });
 ```
 
-Every client of the limiter receives this event on its own heartbeats, and the jobs it reports always belong to other clients. A live client can briefly count as unresponsive, for example when its event loop is blocked or it misses a capacity handoff, so short bursts are expected. A crashed client keeps being reported until its jobs expire, and forever if they have no `expiration`.
+Every client of the limiter receives this event on its own heartbeats, which stop while it has no jobs unless [`heartbeatWhenIdle`](#redis-heartbeats) is `true`, and the jobs it reports always belong to other clients. A live client can briefly count as unresponsive, for example when its event loop is blocked or it misses a capacity handoff, so short bursts are expected. A crashed client keeps being reported until its jobs expire, and forever if they have no `expiration`.
 
 **'debug'**
 
@@ -882,6 +882,12 @@ const limiter = new Bottleneck({
 | `timeout`        | `null` (no TTL) | The Redis TTL in milliseconds ([TTL](https://redis.io/commands/ttl)) for the keys created by the limiter. When `timeout` is set, the limiter's state will be automatically removed from Redis after `timeout` milliseconds of inactivity.                         |
 
 **Note: When using Groups**, the `timeout` option has a default of `300000` milliseconds and the generated limiters automatically receive an `id` with the pattern `${group.id}-${KEY}`.
+
+### Redis heartbeats
+
+Redis and ioredis limiters send no heartbeats while they have no jobs. The next call applies any reservoir intervals that elapsed in the meantime, so use `currentReservoir()` rather than reading the balance from Redis directly. A limiter waiting for its reservoir wakes up when the next refill is due, even between heartbeats.
+
+This means a limiter only looks for `"orphaned-jobs"` while it has jobs of its own, or until it has reported that the ones it found are gone. Set `heartbeatWhenIdle: true` to keep sending heartbeats while idle, for example in a process that only monitors.
 
 ### Important considerations when Clustering
 

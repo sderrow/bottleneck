@@ -102,29 +102,46 @@ local process_tick = function (now, always_publish)
   --
   -- Process 'reservoir' changes
   --
+  local refill_at = nil
+
   local reservoirRefreshActive = reservoirRefreshInterval ~= nil and reservoirRefreshAmount ~= nil
-  if reservoirRefreshActive and now >= lastReservoirRefresh + reservoirRefreshInterval then
+  local refreshed = reservoirRefreshActive and now >= lastReservoirRefresh + reservoirRefreshInterval
+  if refreshed then
     reservoir = reservoirRefreshAmount
     redis.call('hmset', settings_key,
       'reservoir', reservoir,
       'lastReservoirRefresh', now
     )
   end
+  if reservoirRefreshActive then
+    refill_at = (refreshed and now or lastReservoirRefresh) + reservoirRefreshInterval
+  end
 
   local reservoirIncreaseActive = reservoirIncreaseInterval ~= nil and reservoirIncreaseAmount ~= nil
   if reservoirIncreaseActive and now >= lastReservoirIncrease + reservoirIncreaseInterval then
     local num_intervals = math.floor((now - lastReservoirIncrease) / reservoirIncreaseInterval)
-    local incr = reservoirIncreaseAmount * num_intervals
+    local credited = num_intervals
+    if refreshed then
+      -- The refresh above overwrote every increase that came before it
+      local since_refresh = (now - lastReservoirRefresh) % math.max(reservoirRefreshInterval, 1)
+      credited = math.min(num_intervals, math.floor(since_refresh / reservoirIncreaseInterval) + 1)
+    end
+    local incr = reservoirIncreaseAmount * credited
     if reservoirIncreaseMaximum ~= nil then
       incr = math.min(incr, reservoirIncreaseMaximum - (reservoir or 0))
     end
     if incr > 0 then
       reservoir = (reservoir or 0) + incr
     end
+    lastReservoirIncrease = lastReservoirIncrease + (num_intervals * reservoirIncreaseInterval)
     redis.call('hmset', settings_key,
       'reservoir', reservoir,
-      'lastReservoirIncrease', lastReservoirIncrease + (num_intervals * reservoirIncreaseInterval)
+      'lastReservoirIncrease', lastReservoirIncrease
     )
+  end
+  if reservoirIncreaseActive then
+    local increase_at = lastReservoirIncrease + reservoirIncreaseInterval
+    refill_at = refill_at and math.min(refill_at, increase_at) or increase_at
   end
 
   --
@@ -215,6 +232,7 @@ local process_tick = function (now, always_publish)
     ['capacity'] = final_capacity,
     ['running'] = running,
     ['reservoir'] = reservoir,
-    ['orphaned'] = orphaned
+    ['orphaned'] = orphaned,
+    ['refill_in'] = refill_at and refill_at - now
   }
 end
