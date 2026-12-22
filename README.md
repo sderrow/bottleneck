@@ -698,6 +698,8 @@ limiter.stop(options).then(() => {
 
 `stop()` returns a promise that resolves once all the `EXECUTING` jobs have completed and, if desired, once all non-`EXECUTING` jobs have been dropped.
 
+With Redis, `stop()` then waits up to one second for the slots it held to be released. A release that fails is retried once here, and on later heartbeat ticks while the limiter stays connected. Dropping a job that was already scheduled gives back its concurrency slot, but not the `reservoir` units or `minTime` it was charged.
+
 | Option                | Default                                                     | Description                                                                                                                                                         |
 | --------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `dropWaitingJobs`     | `true`                                                      | When `true`, drop all the `RECEIVED`, `QUEUED` and `RUNNING` jobs. When `false`, allow those jobs to complete before resolving the Promise returned by this method. |

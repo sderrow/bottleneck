@@ -442,15 +442,19 @@ class Bottleneck {
       enqueueErrorMessage: string;
     };
     if (opts.dropWaitingJobs) {
-      this._run = (_index: string, next: Job) => next.doDrop({ message: opts.dropErrorMessage });
+      const dropRegistered = (index: string, job: Job) => {
+        job.doDrop({ message: opts.dropErrorMessage });
+        this._store.__cancel__(index);
+      };
+      this._run = dropRegistered;
       this._drainOne = (): Promise<null> => this.Promise.resolve(null);
       done = this._registerLock.schedule(() =>
         this._submitLock.schedule(() => {
-          for (const v of Object.values(this._scheduled)) {
+          for (const [index, v] of Object.entries(this._scheduled)) {
             if (this.jobStatus(v.job.options.id) === "RUNNING") {
               clearTimeout(v.timeout);
-              clearTimeout(v.expiration);
-              v.job.doDrop({ message: opts.dropErrorMessage });
+              this._clearGlobalState(index);
+              dropRegistered(index, v.job);
             }
           }
           this._dropAllQueued(opts.dropErrorMessage);
@@ -468,7 +472,7 @@ class Bottleneck {
     this.stop = (): Promise<never> =>
       this.Promise.reject(new BottleneckError("stop() has already been called", "STOPPED"));
 
-    return done as Promise<void>;
+    return done.then(() => this._store.__flushReleases__());
   }
 
   /** @internal */
