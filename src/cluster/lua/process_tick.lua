@@ -1,4 +1,4 @@
-local process_tick = function (now, always_publish)
+local process_tick = function (now, always_publish, cancelled_weight)
 
   local compute_capacity = function (maxConcurrent, running, reservoir)
     if maxConcurrent ~= nil and reservoir ~= nil then
@@ -90,7 +90,7 @@ local process_tick = function (now, always_publish)
 
     -- Apply changes to Zsets
     if acc['total'] > 0 then
-      redis.call('hincrby', settings_key, 'done', acc['total'])
+      redis.call('hincrby', settings_key, 'done', acc['total'] - (cancelled_weight or 0))
       running = tonumber(redis.call('hincrby', settings_key, 'running', -acc['total']))
     end
 

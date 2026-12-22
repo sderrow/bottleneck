@@ -259,6 +259,16 @@ class LocalDatastore {
   }
 
   /** @internal */
+  __cancel__(_index: string): void {
+    // A stopped local limiter has no shared capacity to release.
+  }
+
+  /** @internal */
+  __flushReleases__(): void {
+    // Local releases are never sent to a server.
+  }
+
+  /** @internal */
   async __free__(_index: string, weight: number): Promise<{ running: number }> {
     await this.yieldLoop();
     this._running -= weight;
