@@ -8,6 +8,12 @@ import { load, overwrite } from "../parser";
 import IORedisConnection from "./IORedisConnection";
 import RedisConnection from "./RedisConnection";
 
+const STOP_RELEASE_TIMEOUT_MS = 1000;
+
+// "retry" returns a registration whose job is still queued, "drop" one whose job is gone.
+type Cancellation = "retry" | "drop";
+type Release = { cancellation?: Cancellation; request?: Promise<unknown> };
+
 class RedisDatastore {
   /** @internal */
   _disconnecting = false;
@@ -33,6 +39,8 @@ class RedisDatastore {
   /** @internal */
   _refillTimer: ReturnType<typeof setTimeout> | undefined;
   ready: Promise<RedisClients>;
+  /** @internal Slots to give back that Redis hasn't confirmed yet, by job index. */
+  _pendingReleases = new Map<string, Release>();
 
   constructor(instance: Bottleneck, storeOptions: StoreOptions, storeInstanceOptions: object) {
     this.instance = instance;
@@ -101,7 +109,11 @@ class RedisDatastore {
 
   /** @internal */
   async _heartbeat(): Promise<void> {
-    if (this.connection.terminated || (!this.heartbeatWhenIdle && this._isIdle())) return;
+    if (this.connection.terminated) return;
+    for (const [index, { cancellation, request }] of this._pendingReleases) {
+      if (!request) this._release(index, cancellation);
+    }
+    if (!this.heartbeatWhenIdle && this._isIdle()) return;
     try {
       const reply = (await this.runScript("heartbeat", [])) as
         | [orphaned: number, refillIn: number | null, capacity?: number]
@@ -233,6 +245,10 @@ class RedisDatastore {
         if (name === "heartbeat") {
           return undefined;
         }
+        // Nothing left to release. Recreate the keys only if queued jobs need them.
+        if (name === "free" && this.instance.queued() === 0) {
+          return 0;
+        }
         await this.runScript("init", this.prepareInitSettings(false));
         return this.runScript(name, args);
       } else if (
@@ -327,10 +343,15 @@ class RedisDatastore {
     wait: unknown;
     reservoir: unknown;
   }> {
-    const [success, wait, reservoir] = (await this.runScript(
-      "register",
-      this.prepareArray([index, weight, expiration]),
-    )) as unknown[];
+    let reply: unknown;
+    try {
+      reply = await this.runScript("register", this.prepareArray([index, weight, expiration]));
+    } catch (error) {
+      // Redis may have reserved the slot even though the job stays queued.
+      this._pendingReleases.set(index, { cancellation: "retry" });
+      throw error;
+    }
+    const [success, wait, reservoir] = reply as unknown[];
 
     if (!success) this._wakeOnRefill(wait as number | null);
     return {
@@ -372,9 +393,55 @@ class RedisDatastore {
   }
 
   /** @internal */
-  async __free__(index: string, _weight: number): Promise<{ running: unknown }> {
-    const running = await this.runScript("free", this.prepareArray([index]));
-    return { running };
+  async __free__(
+    index: string,
+    _weight?: number,
+    cancellation?: Cancellation,
+  ): Promise<{ running: unknown }> {
+    const request = this.runScript("free", this.prepareArray([index, cancellation]));
+    const release: Release = { cancellation, request };
+    this._pendingReleases.set(index, release);
+    try {
+      const running = await request;
+      this._pendingReleases.delete(index);
+      return { running };
+    } catch (error) {
+      // The next heartbeat tick retries it.
+      release.request = undefined;
+      throw error;
+    }
+  }
+
+  /** @internal */
+  async _release(index: string, cancellation?: Cancellation): Promise<void> {
+    try {
+      await this.__free__(index, undefined, cancellation);
+    } catch (error) {
+      if (!this._disconnecting) this.instance.Events.trigger("error", error);
+    }
+  }
+
+  /** @internal */
+  __cancel__(index: string): void {
+    this._release(index, "drop");
+  }
+
+  /** @internal Wait for outstanding releases, retrying each failure once. */
+  async __flushReleases__(): Promise<void> {
+    if (this._pendingReleases.size === 0) return;
+    const releases = Array.from(this._pendingReleases, async ([index, release]) => {
+      await release.request?.catch(() => {});
+      if (!this._disconnecting && this._pendingReleases.get(index) === release) {
+        // The queue is gone, so a lost registration has no job to return to it.
+        await this._release(index, release.cancellation && "drop");
+      }
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, STOP_RELEASE_TIMEOUT_MS);
+    });
+    await Promise.race([Promise.all(releases), deadline]);
+    clearTimeout(timer);
   }
 }
 
