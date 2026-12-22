@@ -101,7 +101,12 @@ class RedisDatastore {
     await this.connection.__addLimiter__(this.instance);
     await this.runScript("register_client", [this.instance.queued()]);
     if (!this._disconnecting) {
-      this.heartbeat = setDetachedInterval(() => this._heartbeat(), this.heartbeatInterval);
+      // Beat at least twice per key timeout, or the keys expire under running jobs.
+      const interval =
+        this.timeout == null
+          ? this.heartbeatInterval
+          : Math.min(this.heartbeatInterval, this.timeout / 2);
+      this.heartbeat = setDetachedInterval(() => this._heartbeat(), interval);
       this.heartbeat.unref?.();
     }
     return clients;
@@ -115,11 +120,10 @@ class RedisDatastore {
     }
     if (!this.heartbeatWhenIdle && this._isIdle()) return;
     try {
-      const [running, refillIn, capacity] = ((await this.runScript("heartbeat", [])) ?? [0]) as [
-        orphaned: number,
-        refillIn?: number | null,
-        capacity?: number,
-      ];
+      const [running, refillIn, capacity] = ((await this.runScript(
+        "heartbeat",
+        this._heartbeatArgs(),
+      )) ?? [0]) as [orphaned: number, refillIn?: number | null, capacity?: number];
       if (running > 0 || this._orphaned > 0) {
         this._orphaned = running;
         this.instance.Events.trigger("orphaned-jobs", { running });
@@ -142,10 +146,22 @@ class RedisDatastore {
    * @internal
    */
   _isIdle(): boolean {
-    const [received, queued, running, executing] = this.instance._states.counts;
-    if (received + queued + running + executing > 0) return false;
+    if (this._hasJobs()) return false;
     // Orphans already reported still owe their listener a final `running: 0`.
     return this._orphaned === 0 || this.instance.Events.listenerCount("orphaned-jobs") === 0;
+  }
+
+  /** @internal */
+  _hasJobs(): boolean {
+    const [received, queued, running, executing] = this.instance._states.counts;
+    return received + queued + running + executing > 0;
+  }
+
+  /** @internal Whether jobs are running, and the weight of the next queued job. */
+  _heartbeatArgs(): string[] {
+    const [, , running, executing] = this.instance._states.counts;
+    const next = this.instance.queued() > 0 ? this.instance._queues.getFirst().first() : undefined;
+    return this.prepareArray([running + executing > 0 ? 1 : 0, next?.options.weight]);
   }
 
   /**
@@ -315,7 +331,10 @@ class RedisDatastore {
 
   /** @internal */
   async __groupCheck__(): Promise<boolean> {
-    return this.convertBool(await this.runScript("group_check", []));
+    // A queue can outlive its keys while it waits for orphaned slots to expire.
+    if (this._hasJobs()) return false;
+    const expired = this.convertBool(await this.runScript("group_check", []));
+    return expired && !this._hasJobs();
   }
 
   /** @internal */

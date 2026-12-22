@@ -569,11 +569,12 @@ limiter.on("orphaned-jobs", function ({ running }) {
   // Clustering only. Called on each heartbeat while there are orphaned jobs: running jobs held by
   // clients that haven't contacted Redis for longer than `clientTimeout`, usually because they crashed.
   // `running` is the total weight of those jobs, which stays unavailable until those clients respond
-  // again or the jobs reach their `expiration`. Called once more with `running: 0` when it has been freed.
+  // again, the jobs reach their `expiration`, or the limiter's keys expire. Called once more with
+  // `running: 0` when it has been freed.
 });
 ```
 
-Every client of the limiter receives this event on its own heartbeats, which stop while it has no jobs unless [`heartbeatWhenIdle`](#redis-heartbeats) is `true`, and the jobs it reports always belong to other clients. A live client can briefly count as unresponsive, for example when its event loop is blocked or it misses a capacity handoff, so short bursts are expected. A crashed client keeps being reported until its jobs expire, and forever if they have no `expiration`.
+Every client of the limiter receives this event on its own heartbeats, which stop while it has no jobs unless [`heartbeatWhenIdle`](#redis-heartbeats) is `true`, and the jobs it reports always belong to other clients. A live client can briefly count as unresponsive, for example when its event loop is blocked or it misses a capacity handoff, so short bursts are expected. A crashed client keeps being reported until its jobs or the limiter's keys expire, and forever if the jobs have no `expiration` and the limiter has no `timeout`.
 
 **'debug'**
 
@@ -892,6 +893,8 @@ Redis and ioredis limiters send no heartbeats while they have no jobs. The next 
 This means a limiter only looks for `"orphaned-jobs"` while it has jobs of its own, or until it has reported that the ones it found are gone. Set `heartbeatWhenIdle: true` to keep sending heartbeats while idle, for example in a process that only monitors.
 
 Heartbeats publish a capacity message only when they find new capacity, such as a reservoir refill or an expired job. A limiter with queued jobs also checks for capacity on each of its own heartbeats, in case it missed a message.
+
+When the limiter has a `timeout`, heartbeats keep its keys alive while jobs are running or queued. The exception is a queue that is blocked only by a crashed client's jobs: its keys are left to expire, which frees those slots but also **resets all limiter state**, including a partly used `reservoir`. Set a job `expiration` to recover from crashes without that reset.
 
 ### Important considerations when Clustering
 
