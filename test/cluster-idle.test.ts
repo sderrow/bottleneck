@@ -216,3 +216,55 @@ for (const [kind, refill] of Object.entries({
     await expect(Promise.all(jobs)).resolves.toEqual([1, 2, 3]);
   });
 }
+
+test("Unchanged heartbeats stay silent and a missed wakeup recovers locally", async ({
+  makeLimiter,
+}) => {
+  const waiter = makeLimiter({ reservoir: 0, heartbeatInterval: 15 });
+  await waiter.ready();
+  const store = redisStore(waiter);
+  const messages = vi.spyOn(store, "onMessage");
+  const calls = vi.spyOn(store, "runScript");
+  const waiting = waiter.schedule(async () => "ran");
+  await enqueued(waiter);
+  await waitForState(() => {
+    expect(calls.mock.calls.filter(([name]) => name === "heartbeat").length).toBeGreaterThanOrEqual(
+      3,
+    );
+  });
+  // A marker on the same channel follows all the previous heartbeat messages.
+  const marker = deferred();
+  waiter.once("message", marker.release);
+  await waiter.publish("marker");
+  await marker.signal;
+  expect(messages.mock.calls.map(([, data]) => data)).toEqual(["message:marker"]);
+  // Simulate missing the publish for an external reservoir change.
+  await runCommand(waiter, "hset", [limiterKeys(waiter)[0], "reservoir", "1"]);
+  await expect(waiting).resolves.toBe("ran");
+});
+
+test("A queue doesn't overtake a running job when the Redis keys go missing", async ({
+  makeLimiter,
+}) => {
+  const limiter = makeLimiter({ maxConcurrent: 1, timeout: 60000, heartbeatInterval: 15 });
+  const gate = deferred();
+  const started = deferred();
+  const running = limiter.schedule(() => {
+    started.release();
+    return gate.signal;
+  });
+  const queued = limiter.schedule(async () => "ran");
+  await Promise.all([started.signal, enqueued(limiter)]);
+  expect(limiter.counts()).toMatchObject({ QUEUED: 1, EXECUTING: 1 });
+  const calls = vi.spyOn(redisStore(limiter), "runScript");
+  await runCommand(limiter, "del", limiterKeys(limiter));
+  await waitForState(() => {
+    const beats = calls.mock.calls.filter(([name]) => name === "heartbeat");
+    expect(beats.length).toBeGreaterThanOrEqual(3);
+  });
+  expect(limiter.counts()).toMatchObject({ QUEUED: 1, EXECUTING: 1 });
+  // Finishing the job recreates the keys, and the queue moves on.
+  gate.release();
+  await running;
+  await expect(queued).resolves.toBe("ran");
+});

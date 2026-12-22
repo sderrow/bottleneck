@@ -103,15 +103,20 @@ class RedisDatastore {
   async _heartbeat(): Promise<void> {
     if (this.connection.terminated || (!this.heartbeatWhenIdle && this._isIdle())) return;
     try {
-      const [running, refillIn] = ((await this.runScript("heartbeat", [])) ?? [0]) as [
-        orphaned: number,
-        refillIn?: number | null,
-      ];
+      const reply = (await this.runScript("heartbeat", [])) as
+        | [orphaned: number, refillIn: number | null, capacity?: number]
+        | undefined;
+      const [running, refillIn, capacity] = reply ?? [0];
       if (running > 0 || this._orphaned > 0) {
         this._orphaned = running;
         this.instance.Events.trigger("orphaned-jobs", { running });
       }
       this._wakeOnRefill(refillIn);
+      // Recovers a queue that missed the capacity message, e.g. on reconnect. If the
+      // keys are gone, draining would recreate them and forget the running jobs.
+      if (reply != null && !this._disconnecting && this.instance.queued() > 0) {
+        await this.instance._drainAll(capacity);
+      }
     } catch (e) {
       if (!this._disconnecting) {
         this.instance.Events.trigger("error", e);
