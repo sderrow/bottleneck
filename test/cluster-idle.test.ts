@@ -216,3 +216,29 @@ for (const [kind, refill] of Object.entries({
     await expect(Promise.all(jobs)).resolves.toEqual([1, 2, 3]);
   });
 }
+
+test("Unchanged heartbeats stay silent and a missed wakeup recovers locally", async ({
+  makeLimiter,
+}) => {
+  const waiter = makeLimiter({ reservoir: 0, heartbeatInterval: 15 });
+  await waiter.ready();
+  const store = redisStore(waiter);
+  const messages = vi.spyOn(store, "onMessage");
+  const calls = vi.spyOn(store, "runScript");
+  const waiting = waiter.schedule(async () => "ran");
+  await enqueued(waiter);
+  await waitForState(() => {
+    expect(calls.mock.calls.filter(([name]) => name === "heartbeat").length).toBeGreaterThanOrEqual(
+      3,
+    );
+  });
+  // A marker on the same channel follows all the previous heartbeat messages.
+  const marker = deferred();
+  waiter.once("message", marker.release);
+  await waiter.publish("marker");
+  await marker.signal;
+  expect(messages.mock.calls.map(([, data]) => data)).toEqual(["message:marker"]);
+  // Simulate missing the publish for an external reservoir change.
+  await runCommand(waiter, "hset", [limiterKeys(waiter)[0], "reservoir", "1"]);
+  await expect(waiting).resolves.toBe("ran");
+});

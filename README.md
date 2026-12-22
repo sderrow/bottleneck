@@ -889,6 +889,8 @@ Redis and ioredis limiters send no heartbeats while they have no jobs. The next 
 
 This means a limiter only looks for `"orphaned-jobs"` while it has jobs of its own, or until it has reported that the ones it found are gone. Set `heartbeatWhenIdle: true` to keep sending heartbeats while idle, for example in a process that only monitors.
 
+Heartbeats publish a capacity message only when they find new capacity, such as a reservoir refill or an expired job. A limiter with queued jobs also checks for capacity on each of its own heartbeats, in case it missed a message.
+
 ### Important considerations when Clustering
 
 The first limiter connecting to Redis will store its [constructor options](#constructor) on Redis and all subsequent limiters will be using those settings. You can alter the constructor options used by all the connected limiters by calling `updateSettings()`. The `clearDatastore` option instructs a new limiter to wipe any previous Bottleneck data (for that `id`), including previously stored settings.
