@@ -1,7 +1,7 @@
 import type Bottleneck from "../Bottleneck";
 import type { StoreOptions } from "../types";
 import type { IORedisLib, NodeRedisLib, RedisClients } from "./redis-types";
-import type { ScriptName } from "./Scripts";
+import type { Cancellation, ScriptCall, ScriptReply } from "./Scripts";
 import { runDetached, setDetachedInterval, setDetachedTimeout } from "../async-context";
 import BottleneckError from "../BottleneckError";
 import { load, overwrite } from "../parser";
@@ -10,8 +10,11 @@ import RedisConnection from "./RedisConnection";
 
 const STOP_RELEASE_TIMEOUT_MS = 1000;
 
-// "retry" returns a registration whose job is still queued, "drop" one whose job is gone.
-type Cancellation = "retry" | "drop";
+function errorMessage(error: unknown): string {
+  if (error == null || typeof error !== "object" || !("message" in error)) return "";
+  return typeof error.message === "string" ? error.message : "";
+}
+
 type Release = { cancellation?: Cancellation; request?: Promise<unknown> };
 
 class RedisDatastore {
@@ -117,9 +120,7 @@ class RedisDatastore {
     try {
       const counts = this.instance.counts();
       const pending = counts.RECEIVED + counts.QUEUED + counts.RUNNING + counts.EXECUTING;
-      const reply = (await this.runScript("heartbeat", [pending])) as
-        | [orphaned: number, refillIn: number | null, capacity?: number]
-        | undefined;
+      const reply = await this.runScript("heartbeat", [pending]);
       const [running, refillIn, capacity] = reply ?? [0];
       if (running > 0 || this._orphaned > 0) {
         this._orphaned = running;
@@ -197,7 +198,7 @@ class RedisDatastore {
           return (this.capacityPriorityCounters[counter] = setDetachedTimeout(async () => {
             try {
               delete this.capacityPriorityCounters[counter];
-              await this.runScript("blacklist_client", [priorityClient]);
+              await this.runScript("blacklist_client", [priorityClient ?? ""]);
               return await this.instance._drainAll(capacity);
             } catch (e) {
               if (!this._disconnecting) {
@@ -231,19 +232,19 @@ class RedisDatastore {
     }
   }
 
-  async runScript(name: ScriptName, args: unknown[]): Promise<unknown> {
+  runScript<Call extends ScriptCall>(...call: Call): Promise<ScriptReply<Call[0]>>;
+  async runScript(...call: ScriptCall): Promise<unknown> {
+    const [name, args] = call;
     if (name !== "init" && name !== "register_client") {
       await this.ready;
     }
-    const all_args = [Date.now(), this.clientId, ...args] as unknown[];
+    const all_args = [Date.now(), this.clientId, ...args];
     this.instance.Events.trigger("debug", `Calling Redis script: ${name}.lua`, all_args);
     try {
       return await this.connection.__runScript__(name, this.originalId, all_args);
     } catch (e) {
-      if (
-        typeof (e as Error).message === "string" &&
-        (e as Error).message.match(/^(.*\s)?SETTINGS_KEY_NOT_FOUND$/) !== null
-      ) {
+      const message = errorMessage(e);
+      if (/^(.*\s)?SETTINGS_KEY_NOT_FOUND$/.test(message)) {
         if (name === "heartbeat") {
           return undefined;
         }
@@ -252,21 +253,14 @@ class RedisDatastore {
           return 0;
         }
         await this.runScript("init", this.prepareInitSettings(false));
-        return this.runScript(name, args);
-      } else if (
-        typeof (e as Error).message === "string" &&
-        (e as Error).message.match(/^(.*\s)?UNKNOWN_CLIENT$/) !== null
-      ) {
+        return this.runScript(...call);
+      } else if (/^(.*\s)?UNKNOWN_CLIENT$/.test(message)) {
         await this.runScript("register_client", [this.instance.queued()]);
-        return this.runScript(name, args);
+        return this.runScript(...call);
       } else {
         throw e;
       }
     }
-  }
-
-  prepareArray(arr: unknown[]): string[] {
-    return arr.map((x) => (x != null ? x.toString() : ""));
   }
 
   prepareObject(obj: object): string[] {
@@ -277,7 +271,7 @@ class RedisDatastore {
     return arr;
   }
 
-  prepareInitSettings(clear: boolean): string[] {
+  prepareInitSettings(clear: boolean): [clear: 0 | 1, version: string, ...settings: string[]] {
     const args = this.prepareObject(
       Object.assign({}, this.storeOptions, {
         id: this.originalId,
@@ -286,8 +280,7 @@ class RedisDatastore {
         clientTimeout: this.clientTimeout,
       }),
     );
-    (args as unknown[]).unshift(clear ? 1 : 0, this.instance.version);
-    return args;
+    return [clear ? 1 : 0, this.instance.version, ...args];
   }
 
   convertBool(b: unknown): boolean {
@@ -301,17 +294,17 @@ class RedisDatastore {
   }
 
   /** @internal */
-  __running__(): Promise<unknown> {
+  __running__(): Promise<number> {
     return this.runScript("running", []);
   }
 
   /** @internal */
-  __queued__(): Promise<unknown> {
+  __queued__(): Promise<number> {
     return this.runScript("queued", []);
   }
 
   /** @internal */
-  __done__(): Promise<unknown> {
+  __done__(): Promise<number> {
     return this.runScript("done", []);
   }
 
@@ -321,46 +314,40 @@ class RedisDatastore {
   }
 
   /** @internal */
-  __incrementReservoir__(incr: number): Promise<unknown> {
+  __incrementReservoir__(incr: number): Promise<number> {
     return this.runScript("increment_reservoir", [incr]);
   }
 
   /** @internal */
-  __currentReservoir__(): Promise<unknown> {
+  __currentReservoir__(): Promise<number | null> {
     return this.runScript("current_reservoir", []);
   }
 
   /** @internal */
   async __check__(weight: number): Promise<boolean> {
-    return this.convertBool(await this.runScript("check", this.prepareArray([weight])));
+    return this.convertBool(await this.runScript("check", [weight]));
   }
 
   /** @internal */
   async __register__(
     index: string,
     weight: number,
-    expiration: unknown,
-  ): Promise<{
-    success: boolean;
-    wait: unknown;
-    reservoir: unknown;
-  }> {
-    let reply: unknown;
+    expiration?: number | null,
+  ): Promise<{ success: boolean; wait?: number; reservoir?: number }> {
+    let reply: ScriptReply<"register">;
     try {
-      reply = await this.runScript("register", this.prepareArray([index, weight, expiration]));
+      reply = await this.runScript("register", [index, weight, expiration ?? ""]);
     } catch (error) {
       // Redis may have reserved the slot even though the job stays queued.
       this._pendingReleases.set(index, { cancellation: "retry" });
       throw error;
     }
-    const [success, wait, reservoir] = reply as unknown[];
-
-    if (!success) this._wakeOnRefill(wait as number | null);
-    return {
-      success: this.convertBool(success),
-      wait,
-      reservoir,
-    };
+    if (!reply[0]) {
+      this._wakeOnRefill(reply[1]);
+      return { success: false };
+    }
+    const [, wait, reservoir] = reply;
+    return { success: true, wait, reservoir };
   }
 
   /** @internal */
@@ -370,20 +357,19 @@ class RedisDatastore {
   ): Promise<{
     reachedHWM: boolean;
     blocked: boolean;
-    strategy: unknown;
+    strategy?: number;
   }> {
     try {
-      const [reachedHWM, blocked, strategy] = Array.from(
-        (await this.runScript("submit", this.prepareArray([queueLength, weight]))) as unknown[],
-      );
+      const [reachedHWM, blocked, strategy] = await this.runScript("submit", [queueLength, weight]);
       return {
         reachedHWM: this.convertBool(reachedHWM),
         blocked: this.convertBool(blocked),
         strategy,
       };
     } catch (e) {
-      if (/^(ERR )?OVERWEIGHT/.test((e as Error).message)) {
-        const [, weight2, maxConcurrent] = (e as Error).message.split(":");
+      const message = errorMessage(e);
+      if (/^(ERR )?OVERWEIGHT/.test(message)) {
+        const [, weight2, maxConcurrent] = message.split(":");
         throw new BottleneckError(
           `Impossible to add a job having a weight of ${weight2} to a limiter having a maxConcurrent setting of ${maxConcurrent}`,
           "OVERWEIGHT",
@@ -399,8 +385,8 @@ class RedisDatastore {
     index: string,
     _weight?: number,
     cancellation?: Cancellation,
-  ): Promise<{ running: unknown }> {
-    const request = this.runScript("free", this.prepareArray([index, cancellation]));
+  ): Promise<{ running: number }> {
+    const request = this.runScript("free", [index, cancellation ?? ""]);
     const release: Release = { cancellation, request };
     this._pendingReleases.set(index, release);
     try {
